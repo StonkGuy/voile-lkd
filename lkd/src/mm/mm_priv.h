@@ -110,6 +110,7 @@ typedef struct vtree {
     /* Views of shared objects (vt_view): one entry per object and placement, see vt_views_add. */
     struct vt_view *views;
     uint32_t nviews, views_cap, views_live, views_last;
+    _Atomic uint64_t *vma_gen;
 } vtree;
 
 /* A placement of a shared object in the address space: every VF_HOSTSHARED VMA of the object whose host offset 0
@@ -226,6 +227,9 @@ struct lkd_mm {
     _Atomic int refs;
     pthread_mutex_t lock;        /* mmap_lock, LKD_RANK_MM */
     mm_rwlock vlock;             /* VMA leaf lock, LKD_RANK_VMA: tree readers vs writers */
+    /* Even when quiescent, odd while a VMA writer holds vlock; bumped with release ordering on every
+     * VMA tree or protection mutation so the lock-free TLS VMA cache invalidates on any change. */
+    _Atomic uint64_t vma_gen;
     /* What the engine caches about a guarded host page (lkd_mm_guard_aliases) is valid while the generation of that
      * page keeps the value read with the cache. It changes when a protection in the page may have changed
      * (mm_host_refresh over it), and for every page when a mapping may have (mm_wlock, mm_wunlock). One counter per
@@ -287,6 +291,7 @@ void mm_guard_gen_bump_all(lkd_mm *mm);
 void mm_wlock_range(lkd_mm *mm, uint64_t s, uint64_t e);   /* mm_wlock for a change confined to [s, e) */
 void mm_wunlock_range(lkd_mm *mm, uint64_t s, uint64_t e);
 _Atomic uint64_t *mm_guard_gen_of(lkd_mm *mm, uint64_t hp);
+uint64_t lkd_mm_vma_count(void); /* O(1) live VMA count for the host watchdog */
 void mm_lock(lkd_mm *mm);        /* mmap_lock */
 void mm_unlock(lkd_mm *mm);
 lkd_mm *mm_of(lkd_task *t);
