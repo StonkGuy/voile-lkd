@@ -1,4 +1,4 @@
 [submodule "fex"]
 	path = fex
-	url = https://github.com/SpecialOperations/FEX.git
+	url = https://github.com/StonkGuy/FEX.git
 	branch = obelisk-fx
