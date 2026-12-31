@@ -12,6 +12,9 @@
  * Usage: wsd --dir <private-dir> [--exit-on-disconnect] [--render-percent N]
  */
 #import <Cocoa/Cocoa.h>
+#import <AVFoundation/AVFoundation.h>
+#import <CoreMedia/CoreMedia.h>
+#import <CoreVideo/CoreVideo.h>
 #import <Metal/Metal.h>
 #import <MetalFX/MetalFX.h>
 #import <QuartzCore/QuartzCore.h>
@@ -336,7 +339,7 @@ static BOOL g_immediate_present_env_off;
 static BOOL g_present_immediate_env;
 static BOOL g_display_sync_disabled;
 static int g_frame_rate_cap = -1; /* -1 unset, 0 uncapped, >0 Hz cap */
-static NSUInteger g_overlay_max_drawables = 2;
+static NSUInteger g_overlay_max_drawables = 3;
 
 static BOOL should_disable_display_sync(void) {
   return g_frame_rate_cap == 0 || g_present_immediate_env || g_display_sync_disabled;
@@ -578,6 +581,7 @@ static void probe_frame(WsdBuffer *b, uint64_t client_ns, uint64_t rx_ns) {
 - (void)sendEvent:(uint32_t)type payload:(const void *)p len:(uint32_t)n extra:(NSData *)extra;
 - (void)noteKey:(uint32_t)code down:(BOOL)down;
 - (NSWindowLevel)levelForActive:(BOOL)active;
+- (WsdScale)clientScale;
 - (WsdScale)pointerScale;
 - (CGPoint)screenPointForPixel:(NSPoint)px;
 - (BOOL)floatsForActive:(BOOL)active;
@@ -1546,6 +1550,7 @@ static void audio_clock_leave(WsdAudio *a) {
   dispatch_async(g_audio_clock_queue, ^{ audio_clock_follow(a, NO); });
 }
 
+@class WsdCamera;
 @interface WsdClient : NSObject
 @property int fd;
 @property pid_t pid;
@@ -1555,6 +1560,7 @@ static void audio_clock_leave(WsdAudio *a) {
 @property(strong) NSMutableDictionary<NSNumber *, WsdWindow *> *windows;
 @property(strong) NSMutableDictionary<NSNumber *, WsdBuffer *> *buffers;
 @property(strong) NSMutableDictionary<NSNumber *, WsdAudio *> *audio;
+@property(strong) NSMutableDictionary<NSNumber *, WsdCamera *> *cameras;
 @property(strong) NSMutableDictionary<NSNumber *, NSCursor *> *cursors; /* CURSOR_DEFINE */
 @property(strong) NSMutableDictionary<NSNumber *, id<MTLSharedEvent>> *events; /* WSD_EVENT_IMPORT */
 @property(strong) NSImage *appIconImage; /* last WSD_APP_ICON, applied once client owns a window */
@@ -1566,6 +1572,457 @@ static void audio_clock_leave(WsdAudio *a) {
 @end
 static void set_display_mode(WsdClient *client, uint32_t width, uint32_t height);
 static void maybe_apply_app_icon(WsdClient *client);
+
+/* ---- macOS Camera capture (AVFoundation -> double-buffered BGR24 SHM) ------------------------- */
+
+static dispatch_queue_t g_camera_queue;
+
+static NSArray<AVCaptureDevice *> *wsd_discover_cameras(void) {
+  NSMutableArray<AVCaptureDeviceType> *types = [NSMutableArray arrayWithObject:AVCaptureDeviceTypeBuiltInWideAngleCamera];
+  if (@available(macOS 14.0, *)) {
+    [types addObject:AVCaptureDeviceTypeExternal];
+    [types addObject:AVCaptureDeviceTypeContinuityCamera];
+  } else {
+    [types addObject:AVCaptureDeviceTypeExternalUnknown];
+  }
+  AVCaptureDeviceDiscoverySession *ds =
+      [AVCaptureDeviceDiscoverySession discoverySessionWithDeviceTypes:types
+                                                             mediaType:AVMediaTypeVideo
+                                                              position:AVCaptureDevicePositionUnspecified];
+  return ds.devices ?: @[];
+}
+
+static int camera_mode_priority(uint32_t w, uint32_t h) {
+  if (w == 1280 && h == 720) return 0;
+  if (w == 640 && h == 480) return 1;
+  if (w == 1920 && h == 1080) return 2;
+  if (w == 960 && h == 540) return 3;
+  if (w == 640 && h == 360) return 4;
+  return 100;
+}
+
+static int wsd_contains_case_insensitive(const char *haystack, const char *needle) {
+  size_t nlen = strlen(needle);
+  if (nlen == 0) return 1;
+  for (const char *p = haystack; *p; p++) {
+    if (strncasecmp(p, needle, nlen) == 0) return 1;
+  }
+  return 0;
+}
+
+/* Wine's V4L2 avicap32/qcap path decodes `v4l2_capability.card` via CP_ACP
+ * rather than UTF-8, turning localized macOS camera names like
+ * "MacBook Pro的相机" into mojibake in Windows apps. Keep pure printable ASCII
+ * names verbatim; transliterate common typographic punctuation and strip
+ * remaining non-ASCII bytes for localized names. */
+static void wsd_sanitize_camera_name(const char *src, char *dst, size_t dst_cap) {
+  if (dst_cap == 0) return;
+  if (!src || !src[0]) {
+    snprintf(dst, dst_cap, "%s", "macOS Camera");
+    return;
+  }
+
+  int pure_ascii = 1;
+  for (const unsigned char *p = (const unsigned char *)src; *p; p++) {
+    if (*p < 0x20 || *p > 0x7E) {
+      pure_ascii = 0;
+      break;
+    }
+  }
+  if (pure_ascii) {
+    snprintf(dst, dst_cap, "%s", src);
+    return;
+  }
+
+  char buf[64];
+  size_t n = 0;
+  int prev_space = 1;
+  for (const unsigned char *p = (const unsigned char *)src; *p && n + 1 < sizeof(buf);) {
+    /* UTF-8 typographic single quotes U+2018/U+2019 (e.g. Continuity Camera
+     * "Ethan’s iPhone Camera") -> ASCII '\''. */
+    if (p[0] == 0xE2 && p[1] == 0x80 && (p[2] == 0x98 || p[2] == 0x99)) {
+      buf[n++] = '\'';
+      prev_space = 0;
+      p += 3;
+      continue;
+    }
+    /* UTF-8 en/em dash U+2013/U+2014 -> ASCII '-'. */
+    if (p[0] == 0xE2 && p[1] == 0x80 && (p[2] == 0x93 || p[2] == 0x94)) {
+      buf[n++] = '-';
+      prev_space = 0;
+      p += 3;
+      continue;
+    }
+    if (*p >= 0x20 && *p <= 0x7E) {
+      if (*p == ' ') {
+        if (!prev_space) {
+          buf[n++] = ' ';
+          prev_space = 1;
+        }
+      } else {
+        buf[n++] = (char)*p;
+        prev_space = 0;
+      }
+      p++;
+      continue;
+    }
+    /* Non-ASCII UTF-8 sequence: treat as word separator if we already emitted text. */
+    if (!prev_space && n + 1 < sizeof(buf)) {
+      buf[n++] = ' ';
+      prev_space = 1;
+    }
+    p++;
+  }
+  while (n > 0 && (buf[n - 1] == ' ' || buf[n - 1] == '-' || buf[n - 1] == '_' ||
+                   buf[n - 1] == ':' || buf[n - 1] == '\'' || buf[n - 1] == '/')) {
+    n--;
+  }
+  buf[n] = '\0';
+
+  if (n == 0) {
+    snprintf(dst, dst_cap, "%s", "macOS Camera");
+  } else if (!wsd_contains_case_insensitive(buf, "camera") &&
+             !wsd_contains_case_insensitive(buf, "cam")) {
+    snprintf(dst, dst_cap, "%s Camera", buf);
+  } else {
+    snprintf(dst, dst_cap, "%s", buf);
+  }
+}
+
+static void wsd_populate_camera_info(AVCaptureDevice *dev, uint32_t idx, struct wsd_camera_info *info) {
+  memset(info, 0, sizeof(*info));
+  info->index = idx;
+  wsd_sanitize_camera_name(dev.localizedName.UTF8String, info->name, sizeof(info->name));
+
+  struct wsd_camera_mode cand[32];
+  uint32_t ncand = 0;
+  for (int pass = 0; pass < 2 && ncand == 0; pass++) {
+    for (AVCaptureDeviceFormat *fmt in dev.formats) {
+      CMVideoDimensions dim = CMVideoFormatDescriptionGetDimensions(fmt.formatDescription);
+      if (dim.width < 160 || dim.height < 120 || dim.width > 1920 || dim.height > 1080) continue;
+      if (pass == 0 && dim.width < dim.height) continue; /* prefer landscape on first pass */
+      double maxFps = 30.0;
+      for (AVFrameRateRange *r in fmt.videoSupportedFrameRateRanges) {
+        if (r.maxFrameRate > maxFps) maxFps = r.maxFrameRate;
+      }
+      uint32_t fps = maxFps >= 59.0 ? 60u : (maxFps >= 29.0 ? 30u : (uint32_t)llround(maxFps));
+      if (fps < 1) fps = 30;
+
+      BOOL merged = NO;
+      for (uint32_t j = 0; j < ncand; j++) {
+        if (cand[j].width == (uint32_t)dim.width && cand[j].height == (uint32_t)dim.height) {
+          if (fps > cand[j].fps_den) cand[j].fps_den = fps;
+          merged = YES;
+          break;
+        }
+      }
+      if (!merged && ncand < 32) {
+        cand[ncand++] = (struct wsd_camera_mode){(uint32_t)dim.width, (uint32_t)dim.height, 1u, fps};
+      }
+    }
+  }
+
+  /* Sort preferred modes first (720p, 480p, 1080p, then ascending area). */
+  for (uint32_t i = 0; i < ncand; i++) {
+    for (uint32_t j = i + 1; j < ncand; j++) {
+      int pi = camera_mode_priority(cand[i].width, cand[i].height);
+      int pj = camera_mode_priority(cand[j].width, cand[j].height);
+      uint64_t ai = (uint64_t)cand[i].width * cand[i].height;
+      uint64_t aj = (uint64_t)cand[j].width * cand[j].height;
+      if (pj < pi || (pj == pi && aj < ai)) {
+        struct wsd_camera_mode tmp = cand[i];
+        cand[i] = cand[j];
+        cand[j] = tmp;
+      }
+    }
+  }
+
+  if (ncand == 0) {
+    info->modes[0] = (struct wsd_camera_mode){1280u, 720u, 1u, 30u};
+    info->modes[1] = (struct wsd_camera_mode){640u, 480u, 1u, 30u};
+    info->mode_count = 2;
+  } else {
+    info->mode_count = ncand > WSD_CAMERA_MAX_MODES ? WSD_CAMERA_MAX_MODES : ncand;
+    for (uint32_t i = 0; i < info->mode_count; i++) info->modes[i] = cand[i];
+  }
+}
+
+@interface WsdCamera : NSObject <AVCaptureVideoDataOutputSampleBufferDelegate>
+@property uint32_t streamId;
+@property uint32_t cameraIndex;
+@property uint32_t width, height, frameBytes;
+@property void *map;
+@property size_t mapLen;
+@property struct wsd_camera_shm *shm;
+@property uint8_t *pixels;
+@property(strong) AVCaptureSession *session;
+@property(strong) AVCaptureVideoDataOutput *output;
+@property(strong) dispatch_queue_t sampleQueue;
+@property(weak) WsdClient *client;
+@property BOOL stopped;
+@end
+
+@implementation WsdCamera {
+  _Atomic int _pendingNotify;
+  uint64_t _seq;
+}
+
+- (int)startOnCameraQueueWithFps:(uint32_t)reqFps {
+  if (self.stopped || !self.shm) return -ECANCELED;
+
+  AVAuthorizationStatus auth = [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeVideo];
+  if (auth == AVAuthorizationStatusNotDetermined) {
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    __block BOOL granted = NO;
+    [AVCaptureDevice requestAccessForMediaType:AVMediaTypeVideo
+                             completionHandler:^(BOOL ok) {
+                               granted = ok;
+                               dispatch_semaphore_signal(sem);
+                             }];
+    dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 60LL * NSEC_PER_SEC));
+    auth = granted ? AVAuthorizationStatusAuthorized : AVAuthorizationStatusDenied;
+  }
+  if (self.stopped || !self.shm) return -ECANCELED;
+  if (auth != AVAuthorizationStatusAuthorized) {
+    atomic_store_explicit((_Atomic uint32_t *)&self.shm->status, WSD_CAMERA_STATUS_DENIED, memory_order_release);
+    LOG("camera stream %u: macOS camera permission denied (status=%ld)", self.streamId, (long)auth);
+    return -EACCES;
+  }
+
+  NSArray<AVCaptureDevice *> *devs = wsd_discover_cameras();
+  if (self.cameraIndex >= devs.count) {
+    atomic_store_explicit((_Atomic uint32_t *)&self.shm->status, WSD_CAMERA_STATUS_ERROR, memory_order_release);
+    return -ENODEV;
+  }
+  AVCaptureDevice *dev = devs[self.cameraIndex];
+
+  NSError *err = nil;
+  AVCaptureDeviceInput *input = [AVCaptureDeviceInput deviceInputWithDevice:dev error:&err];
+  if (!input) {
+    LOG("camera stream %u: deviceInputWithDevice failed: %s", self.streamId,
+        err ? err.localizedDescription.UTF8String : "unknown");
+    atomic_store_explicit((_Atomic uint32_t *)&self.shm->status, WSD_CAMERA_STATUS_ERROR, memory_order_release);
+    return -EIO;
+  }
+
+  AVCaptureSession *session = [AVCaptureSession new];
+  [session beginConfiguration];
+  if (self.width == 640 && self.height == 480 && [session canSetSessionPreset:AVCaptureSessionPreset640x480]) {
+    session.sessionPreset = AVCaptureSessionPreset640x480;
+  } else if (self.width == 1280 && self.height == 720 && [session canSetSessionPreset:AVCaptureSessionPreset1280x720]) {
+    session.sessionPreset = AVCaptureSessionPreset1280x720;
+  } else if (self.width == 1920 && self.height == 1080 && [session canSetSessionPreset:AVCaptureSessionPreset1920x1080]) {
+    session.sessionPreset = AVCaptureSessionPreset1920x1080;
+  }
+  if (![session canAddInput:input]) {
+    [session commitConfiguration];
+    atomic_store_explicit((_Atomic uint32_t *)&self.shm->status, WSD_CAMERA_STATUS_ERROR, memory_order_release);
+    return -EIO;
+  }
+  [session addInput:input];
+
+  /* Select the closest matching native format for the requested resolution. */
+  AVCaptureDeviceFormat *bestFmt = nil;
+  int bestRank = INT_MAX;
+  uint64_t bestDist = UINT64_MAX;
+  for (AVCaptureDeviceFormat *f in dev.formats) {
+    CMVideoDimensions d = CMVideoFormatDescriptionGetDimensions(f.formatDescription);
+    if (d.width <= 0 || d.height <= 0) continue;
+    int rank = (d.width == (int32_t)self.width && d.height == (int32_t)self.height)
+                   ? 0
+                   : ((d.width >= (int32_t)self.width && d.height >= (int32_t)self.height) ? 1 : 2);
+    int64_t dw = (int64_t)d.width - (int64_t)self.width;
+    int64_t dh = (int64_t)d.height - (int64_t)self.height;
+    uint64_t dist = (uint64_t)(dw * dw + dh * dh);
+    if (rank < bestRank || (rank == bestRank && dist < bestDist)) {
+      bestRank = rank;
+      bestDist = dist;
+      bestFmt = f;
+    }
+  }
+  if (bestFmt && [dev lockForConfiguration:&err]) {
+    dev.activeFormat = bestFmt;
+    double targetFps = reqFps > 0 ? (double)reqFps : 30.0;
+    for (AVFrameRateRange *r in bestFmt.videoSupportedFrameRateRanges) {
+      if (targetFps >= r.minFrameRate - 0.1 && targetFps <= r.maxFrameRate + 0.1) {
+        CMTime dur = CMTimeMake(1, (int32_t)(reqFps > 0 ? reqFps : 30));
+        dev.activeVideoMinFrameDuration = dur;
+        dev.activeVideoMaxFrameDuration = dur;
+        break;
+      }
+    }
+    [dev unlockForConfiguration];
+  }
+
+  AVCaptureVideoDataOutput *output = [AVCaptureVideoDataOutput new];
+  output.alwaysDiscardsLateVideoFrames = YES;
+  output.videoSettings = @{(id)kCVPixelBufferPixelFormatTypeKey : @(kCVPixelFormatType_32BGRA)};
+  self.sampleQueue = dispatch_queue_create(
+      "wsd.camera.sample", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0));
+  [output setSampleBufferDelegate:self queue:self.sampleQueue];
+  if (![session canAddOutput:output]) {
+    [session commitConfiguration];
+    atomic_store_explicit((_Atomic uint32_t *)&self.shm->status, WSD_CAMERA_STATUS_ERROR, memory_order_release);
+    return -EIO;
+  }
+  [session addOutput:output];
+  [session commitConfiguration];
+
+  /* On macOS, AVCaptureSession's commitConfiguration can reset dev.activeFormat to the
+   * sessionPreset default, so re-apply the exact native format and frame duration after commit. */
+  if (bestFmt && [dev lockForConfiguration:&err]) {
+    dev.activeFormat = bestFmt;
+    double targetFps = reqFps > 0 ? (double)reqFps : 30.0;
+    for (AVFrameRateRange *r in bestFmt.videoSupportedFrameRateRanges) {
+      if (targetFps >= r.minFrameRate - 0.1 && targetFps <= r.maxFrameRate + 0.1) {
+        CMTime dur = CMTimeMake(1, (int32_t)(reqFps > 0 ? reqFps : 30));
+        dev.activeVideoMinFrameDuration = dur;
+        dev.activeVideoMaxFrameDuration = dur;
+        break;
+      }
+    }
+    [dev unlockForConfiguration];
+  }
+
+  self.session = session;
+  self.output = output;
+  atomic_store_explicit((_Atomic uint32_t *)&self.shm->status, WSD_CAMERA_STATUS_STREAMING, memory_order_release);
+  [session startRunning];
+  LOG("camera stream %u: started '%s' (%ux%u @ %u fps)", self.streamId,
+      dev.localizedName.UTF8String ?: "camera", self.width, self.height, reqFps ? reqFps : 30u);
+  return 0;
+}
+
+- (void)captureOutput:(AVCaptureOutput *)output
+    didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
+           fromConnection:(AVCaptureConnection *)connection {
+  (void)output; (void)connection;
+  if (self.stopped || !self.shm || !self.pixels) return;
+  CVImageBufferRef img = CMSampleBufferGetImageBuffer(sampleBuffer);
+  if (!img) return;
+  if (CVPixelBufferLockBaseAddress(img, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) return;
+
+  size_t srcW = CVPixelBufferGetWidth(img);
+  size_t srcH = CVPixelBufferGetHeight(img);
+  size_t srcStride = CVPixelBufferGetBytesPerRow(img);
+  const uint8_t *srcBase = (const uint8_t *)CVPixelBufferGetBaseAddress(img);
+  if (srcBase && srcW > 0 && srcH > 0) {
+    uint64_t nextSeq = _seq + 1;
+    uint32_t dstW = self.width, dstH = self.height;
+    uint8_t *dstBase = self.pixels + (size_t)(nextSeq & 1ULL) * self.frameBytes;
+    if (srcW == dstW && srcH == dstH) {
+      for (uint32_t y = 0; y < dstH; y++) {
+        const uint8_t *s = srcBase + (size_t)y * srcStride;
+        uint8_t *d = dstBase + (size_t)y * dstW * 3u;
+        for (uint32_t x = 0; x < dstW; x++) {
+          d[0] = s[0]; /* B */
+          d[1] = s[1]; /* G */
+          d[2] = s[2]; /* R */
+          s += 4;
+          d += 3;
+        }
+      }
+    } else {
+      /* Aspect-preserving center-crop + bilinear downsample so 16:9 sensors never stretch
+       * when a guest requests 4:3 (e.g. 640x480). */
+      double srcAspect = (double)srcW / (double)srcH;
+      double dstAspect = (double)dstW / (double)dstH;
+      double cropX = 0.0, cropY = 0.0, cropW = (double)srcW, cropH = (double)srcH;
+      if (srcAspect > dstAspect + 1e-4) {
+        cropW = (double)srcH * dstAspect;
+        cropX = ((double)srcW - cropW) * 0.5;
+      } else if (dstAspect > srcAspect + 1e-4) {
+        cropH = (double)srcW / dstAspect;
+        cropY = ((double)srcH - cropH) * 0.5;
+      }
+      for (uint32_t y = 0; y < dstH; y++) {
+        double fy = cropY + ((double)y + 0.5) * cropH / (double)dstH - 0.5;
+        if (fy < 0.0) fy = 0.0;
+        size_t y0 = (size_t)fy;
+        if (y0 >= srcH) y0 = srcH - 1;
+        size_t y1 = (y0 + 1 < srcH) ? y0 + 1 : y0;
+        double wy = fy - (double)y0;
+        if (wy < 0.0) wy = 0.0;
+        if (wy > 1.0) wy = 1.0;
+        uint32_t iy1 = (uint32_t)(wy * 256.0 + 0.5);
+        uint32_t iy0 = 256u - iy1;
+        const uint8_t *row0 = srcBase + y0 * srcStride;
+        const uint8_t *row1 = srcBase + y1 * srcStride;
+        uint8_t *d = dstBase + (size_t)y * dstW * 3u;
+        for (uint32_t x = 0; x < dstW; x++) {
+          double fx = cropX + ((double)x + 0.5) * cropW / (double)dstW - 0.5;
+          if (fx < 0.0) fx = 0.0;
+          size_t x0 = (size_t)fx;
+          if (x0 >= srcW) x0 = srcW - 1;
+          size_t x1 = (x0 + 1 < srcW) ? x0 + 1 : x0;
+          double wx = fx - (double)x0;
+          if (wx < 0.0) wx = 0.0;
+          if (wx > 1.0) wx = 1.0;
+          uint32_t ix1 = (uint32_t)(wx * 256.0 + 0.5);
+          uint32_t ix0 = 256u - ix1;
+          const uint8_t *p00 = row0 + x0 * 4u;
+          const uint8_t *p10 = row0 + x1 * 4u;
+          const uint8_t *p01 = row1 + x0 * 4u;
+          const uint8_t *p11 = row1 + x1 * 4u;
+          uint32_t w00 = ix0 * iy0, w10 = ix1 * iy0, w01 = ix0 * iy1, w11 = ix1 * iy1;
+          d[0] = (uint8_t)((p00[0] * w00 + p10[0] * w10 + p01[0] * w01 + p11[0] * w11 + 32768u) >> 16);
+          d[1] = (uint8_t)((p00[1] * w00 + p10[1] * w10 + p01[1] * w01 + p11[1] * w11 + 32768u) >> 16);
+          d[2] = (uint8_t)((p00[2] * w00 + p10[2] * w10 + p01[2] * w01 + p11[2] * w11 + 32768u) >> 16);
+          d += 3;
+        }
+      }
+    }
+    _seq = nextSeq;
+    self.shm->timestamp_ns = now_ns();
+    atomic_store_explicit((_Atomic uint32_t *)&self.shm->status, WSD_CAMERA_STATUS_STREAMING, memory_order_relaxed);
+    atomic_store_explicit((_Atomic uint64_t *)&self.shm->frame_seq, nextSeq, memory_order_release);
+    if (nextSeq == 1) {
+      LOG("camera stream %u: first frame delivered (%ux%u, src=%zux%zu)", self.streamId, dstW, dstH, srcW, srcH);
+    }
+
+    if (atomic_exchange_explicit(&_pendingNotify, 1, memory_order_acq_rel) == 0) {
+      __weak WsdCamera *weakCam = self;
+      dispatch_async(dispatch_get_main_queue(), ^{
+        WsdCamera *cam = weakCam;
+        if (!cam || cam.stopped) return;
+        atomic_store_explicit(&cam->_pendingNotify, 0, memory_order_release);
+        WsdClient *c = cam.client;
+        if (!c || c.dead) return;
+        struct wsd_ev_camera_frame ev = {
+            cam.streamId,
+            WSD_CAMERA_STATUS_STREAMING,
+            atomic_load_explicit((_Atomic uint64_t *)&cam.shm->frame_seq, memory_order_acquire),
+        };
+        [c send:WSD_EV_CAMERA_FRAME payload:&ev len:sizeof(ev) extra:nil];
+      });
+    }
+  }
+  CVPixelBufferUnlockBaseAddress(img, kCVPixelBufferLock_ReadOnly);
+}
+
+/* On g_camera_queue: stop AVCaptureSession, wait for any in-flight sample callback, then unmap SHM. */
+- (void)teardown {
+  if (self.stopped) return;
+  self.stopped = YES;
+  [self.output setSampleBufferDelegate:nil queue:nil];
+  if (self.session) {
+    if (self.session.running) [self.session stopRunning];
+    self.session = nil;
+  }
+  self.output = nil;
+  if (self.sampleQueue) {
+    dispatch_sync(self.sampleQueue, ^{});
+    self.sampleQueue = nil;
+  }
+  if (self.map) {
+    munmap(self.map, self.mapLen);
+    self.map = NULL;
+    self.shm = NULL;
+    self.pixels = NULL;
+  }
+  LOG("camera stream %u: stopped", self.streamId);
+}
+@end
 
 /* The cursor is hidden while the client asks for it, unless one of its windows stopped showing frames. */
 static void apply_cursor(void);
@@ -2076,9 +2533,37 @@ static void signal_event_monotonic(id<MTLSharedEvent> ev, uint64_t val) {
 - (void)sendEvent:(uint32_t)type payload:(const void *)p len:(uint32_t)n extra:(NSData *)extra {
   [self.client send:type payload:p len:n extra:extra];
 }
+/* Wine has one display at (0,0). A fullscreen window covers that many pixels even when AppKit puts it on
+ * another display, whose size in points, aspect ratio and backing scale can all differ. */
+- (WsdScale)clientScale {
+  NSSize v = self.view.bounds.size;
+  if (self.fullscreen && v.width > 0 && v.height > 0 && g_display.display_width_px && g_display.display_height_px)
+    return (WsdScale){g_display.display_width_px / v.width, g_display.display_height_px / v.height};
+  return backing_scale_xy(self.window);
+}
+/* A Win32 client rectangle can stay the same while its position in the layer changes. The origin in
+ * AppKit depends on the view height, and moving between screens can change the scale without a resize. */
+- (void)layoutOverlay {
+  if (self.directScanout) return;
+  CAMetalLayer *layer = self.overlay.overlaySublayer;
+  if (!layer) return;
+  WsdScale s = [self clientScale];
+  NSRect px = self.overlayPx;
+  if (px.size.width <= 0 || px.size.height <= 0) return;
+  CGRect frame = CGRectMake(px.origin.x / s.x, self.view.bounds.size.height - NSMaxY(px) / s.y,
+                            px.size.width / s.x, px.size.height / s.y);
+  if (layer.superlayer == self.view.layer && CGRectEqualToRect(layer.frame, frame) && layer.contentsScale == s.x) return;
+  [CATransaction begin];
+  [CATransaction setDisableActions:YES];
+  if (layer.superlayer != self.view.layer) [self.view.layer addSublayer:layer];
+  layer.contentsScale = s.x;
+  layer.frame = frame;
+  [CATransaction commit];
+}
 - (void)sendResize {
+  [self layoutOverlay];
   NSSize sz = self.view.bounds.size;
-  WsdScale s = backing_scale_xy(self.window);
+  WsdScale s = [self clientScale];
   struct wsd_ev_resize r = {self.windowId, (uint32_t)lround(sz.width * s.x), (uint32_t)lround(sz.height * s.y),
                             (uint32_t)lround(s.x * 1000)};
   [self sendEvent:WSD_EV_RESIZE payload:&r len:sizeof(r) extra:nil];
@@ -2093,7 +2578,7 @@ static void signal_event_monotonic(id<MTLSharedEvent> ev, uint64_t val) {
  * swapchain removes the plane (PRESENT_REGION 0x0) for a moment, and the base plane's last frame may be a GDI one
  * of an older size. */
 - (WsdScale)pointerScale {
-  WsdScale s = backing_scale_xy(self.window);
+  WsdScale s = [self clientScale];
   WsdBuffer *b = self.lastBuffer;
   NSSize v = self.view.bounds.size;
   if (!b || self.overlay || self.overlayGone || v.width < 1 || v.height < 1) return s;
@@ -2225,15 +2710,8 @@ static void signal_event_monotonic(id<MTLSharedEvent> ev, uint64_t val) {
     [CATransaction commit];
     return;
   }
-  if (!o.layer || !o.layer.superlayer) return;
-  WsdScale s = backing_scale_xy(self.window);
-  NSSize vs = self.view.bounds.size;
-  NSRect px = self.overlayPx;
-  [CATransaction begin];
-  [CATransaction setDisableActions:YES];
-  o.layer.frame = CGRectMake(px.origin.x / s.x, vs.height - (px.origin.y + px.size.height) / s.y, px.size.width / s.x,
-                             px.size.height / s.y);
-  [CATransaction commit];
+  if (!o.overlaySublayer || !o.overlaySublayer.superlayer) return;
+  [self layoutOverlay];
 }
 - (BOOL)isDirectScanoutCandidate {
   if (!(self.fullscreen || self.nativeFullscreen) || self.transitioning || self.nativeFullscreenTransition)
@@ -2370,6 +2848,11 @@ static void signal_event_monotonic(id<MTLSharedEvent> ev, uint64_t val) {
   [self logState:"native-fullscreen-off"];
   [self sendResize];
   [self sendFrame];
+}
+- (void)windowDidChangeBackingProperties:(NSNotification *)n {
+  NSNumber *old = n.userInfo[NSBackingPropertyOldScaleFactorKey];
+  if (!self.view || (old && old.doubleValue == self.window.backingScaleFactor)) return;
+  [self windowDidResize:n];
 }
 /* The user (or AppKit, e.g. moving it off a removed screen) moved or resized the window: the client follows. */
 - (void)sendFrame {
@@ -2732,6 +3215,12 @@ static void signal_event_monotonic(id<MTLSharedEvent> ev, uint64_t val) {
 
 - (int)maxInFlightDrawables {
   int maxD = (int)self.layer.maximumDrawableCount;
+  BOOL direct = self.isOverlay && self.base.directScanout;
+  /* Windowed composited sublayers sit behind WindowServer (+1 frame latency before presentedHandler
+   * fires). Holding back a drawable (maxD - 1 == 2) starves 120 Hz compositing into an 8.33/16.67 ms
+   * (80 FPS) cadence, so allow all 3 drawables in flight when composited and keep maxD - 1 in
+   * direct-to-display fullscreen for lowest latency. */
+  if (!direct && self.isOverlay && maxD >= 3) return maxD;
   return (self.nPresented > 0 && maxD >= 2) ? (maxD - 1) : maxD;
 }
 
@@ -3249,11 +3738,13 @@ static void signal_event_monotonic(id<MTLSharedEvent> ev, uint64_t val) {
   [w setFrame:[w frameRectForContentRect:content] display:YES];
   self.transitioning = NO;
   LOG("window %u frame px (%d,%d %ux%u) flags 0x%x", self.windowId, f->x, f->y, f->width, f->height, f->flags);
-  if (resized) [self sendResize];
+  WsdScale now = backing_scale_xy(w);
+  BOOL rescaled = s.x != now.x || s.y != now.y;
+  if (resized || rescaled) [self sendResize];
   /* AppKit keeps a title bar below the menu bar and inside the screen (a Win32 caption is shorter than the macOS
    * title bar, e.g. a maximized window): the client takes the frame the window really got. */
   NSRect got = [w contentRectForFrameRect:w.frame];
-  if (fabs(got.origin.x - content.origin.x) > 0.5 || fabs(got.origin.y - content.origin.y) > 0.5 ||
+  if (rescaled || fabs(got.origin.x - content.origin.x) > 0.5 || fabs(got.origin.y - content.origin.y) > 0.5 ||
       fabs(got.size.width - content.size.width) > 0.5 || fabs(got.size.height - content.size.height) > 0.5)
     [self sendFrame];
 }
@@ -3381,10 +3872,10 @@ static void signal_event_monotonic(id<MTLSharedEvent> ev, uint64_t val) {
 /* Places the overlay plane at a rectangle of the content view given in pixels (top-left origin). */
 - (WsdWindow *)overlayAt:(NSRect)px {
   WsdWindow *o = self.overlay;
-  WsdScale s = backing_scale_xy(self.window);
   BOOL created = NO;
   if (!o) {
     created = YES;
+    WsdScale s = [self clientScale];
     o = [WsdWindow new];
     o.isOverlay = YES;
     o.base = self;
@@ -3405,13 +3896,7 @@ static void signal_event_monotonic(id<MTLSharedEvent> ev, uint64_t val) {
   /* A new plane is placed even at the rectangle of the one before it: a game that recreates its swapchain removes
    * the plane and presents again to the same rectangle, and the new layer would stay 0x0 (never displayed). */
   if (!self.directScanout && (rectChanged || !o.overlaySublayer.superlayer)) {
-    NSSize vs = self.view.bounds.size;
-    [CATransaction begin];
-    [CATransaction setDisableActions:YES];
-    if (!o.overlaySublayer.superlayer) [self.view.layer addSublayer:o.overlaySublayer];
-    o.overlaySublayer.frame = CGRectMake(px.origin.x / s.x, vs.height - (px.origin.y + px.size.height) / s.y,
-                                         px.size.width / s.x, px.size.height / s.y);
-    [CATransaction commit];
+    [self layoutOverlay];
     LOG("window %u: overlay at px (%.0f,%.0f %.0fx%.0f)", self.windowId, px.origin.x, px.origin.y, px.size.width, px.size.height);
   } else if (rectChanged && self.directScanout) {
     LOG("window %u: direct-to-display rect px (%.0f,%.0f %.0fx%.0f)", self.windowId, px.origin.x, px.origin.y,
@@ -3456,9 +3941,14 @@ static CGPoint warp_point(WsdClient *c, int32_t x, int32_t y) {
     WsdWindow *w = (WsdWindow *)nw.delegate;
     if (w.client != c || !w.shown) continue;
     /* client pixels from the content's top-left, as -sendFrame gives it */
-    WsdScale s = backing_scale_xy(nw), ps = [w pointerScale];
-    NSRect r = [nw contentRectForFrameRect:nw.frame];
-    double cx = x - r.origin.x * s.x, cy = y - (top - NSMaxY(r)) * s.y;
+    WsdScale ps = [w pointerScale];
+    double cx = x, cy = y;
+    if (!w.fullscreen) {
+      WsdScale s = [w clientScale];
+      NSRect r = [nw contentRectForFrameRect:nw.frame];
+      cx -= r.origin.x * s.x;
+      cy -= (top - NSMaxY(r)) * s.y;
+    }
     NSSize v = w.view.bounds.size;
     if (cx >= 0 && cy >= 0 && cx < v.width * ps.x && cy < v.height * ps.y)
       return [w screenPointForPixel:NSMakePoint(cx, cy)];
@@ -3551,6 +4041,10 @@ static CGPoint warp_point(WsdClient *c, int32_t x, int32_t y) {
     dispatch_async(a.input ? g_audio_input_queue : g_audio_queue, ^{ [a teardown]; });
   }
   [self.audio removeAllObjects];
+  for (WsdCamera *cam in self.cameras.allValues) {
+    dispatch_async(g_camera_queue, ^{ [cam teardown]; });
+  }
+  [self.cameras removeAllObjects];
   if (g_cursor && [self.cursors.allValues containsObject:g_cursor]) {
     g_cursor = nil;
     apply_cursor();
@@ -3646,6 +4140,9 @@ static CGPoint warp_point(WsdClient *c, int32_t x, int32_t y) {
     if (g_frame_rate_cap > 0) {
       float hz = (float)g_frame_rate_cap;
       w.link.preferredFrameRateRange = CAFrameRateRangeMake(hz, hz, hz);
+    } else {
+      float maxHz = (float)[w windowMaxHz];
+      w.link.preferredFrameRateRange = CAFrameRateRangeMake(maxHz, maxHz, maxHz);
     }
     [w.link addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
   }
@@ -3922,7 +4419,7 @@ static void maybe_apply_app_icon(WsdClient *client) {
 
 - (void)debugInject:(WsdWindow *)w scenario:(uint32_t)sc {
   NSWindow *nw = w.window;
-  WsdScale s = backing_scale_xy(nw);
+  WsdScale s = [w clientScale];
   NSInteger wn = nw.windowNumber;
   NSTimeInterval t = NSProcessInfo.processInfo.systemUptime;
   NSPoint p = NSMakePoint(10 / s.x, w.view.bounds.size.height - 20 / s.y); /* pixel (10,20) */
@@ -4264,9 +4761,9 @@ static void maybe_apply_app_icon(WsdClient *client) {
       g_injecting = NO;
       break;
     }
-    /* kinds 2 and 5: view pixels (a, b) are view points at the backing scale; the view reports them back through
+    /* kinds 2 and 5: view pixels (a, b) are view points at the client scale; the view reports them back through
      * -pointerScale, as a real pointer's */
-    WsdScale sc = backing_scale_xy(nw);
+    WsdScale sc = [best clientScale];
     NSPoint p = NSMakePoint(m->a / sc.x, best.view.bounds.size.height - m->b / sc.y);
     if (m->kind == 1) {
       NSEvent *e = [NSEvent keyEventWithType:m->b ? NSEventTypeKeyDown : NSEventTypeKeyUp location:NSZeroPoint
@@ -4411,7 +4908,8 @@ static void maybe_apply_app_icon(WsdClient *client) {
     } else if (hz > 0) {
       range = CAFrameRateRangeMake(hz, hz, hz);
     } else {
-      range = CAFrameRateRangeDefault;
+      float maxHz = (float)[w windowMaxHz];
+      range = CAFrameRateRangeMake(maxHz, maxHz, maxHz);
     }
     w.link.preferredFrameRateRange = range;
     if (w.overlay && w.overlay.link) w.overlay.link.preferredFrameRateRange = range;
@@ -4570,6 +5068,99 @@ static void maybe_apply_app_icon(WsdClient *client) {
     }
     break;
   }
+  case WSD_CAMERA_LIST: {
+    NSArray<AVCaptureDevice *> *devs = wsd_discover_cameras();
+    uint32_t count = (uint32_t)MIN(devs.count, (NSUInteger)WSD_CAMERA_MAX_DEVS);
+    struct wsd_ev_camera_list hdr = {count, 0};
+    NSMutableData *extra = [NSMutableData dataWithLength:(NSUInteger)count * sizeof(struct wsd_camera_info)];
+    struct wsd_camera_info *infos = extra.mutableBytes;
+    for (uint32_t i = 0; i < count; i++) {
+      wsd_populate_camera_info(devs[i], i, &infos[i]);
+    }
+    [self send:WSD_EV_CAMERA_LIST payload:&hdr len:sizeof(hdr) extra:(count ? extra : nil)];
+    break;
+  }
+  case WSD_CAMERA_OPEN: {
+    NEED(wsd_camera_open);
+    if (!self.fdQueue.count) {
+      struct wsd_ev_camera_opened rep = {m->stream_id, 0, 0, WSD_CAMERA_STATUS_ERROR, -EBADF, 0};
+      [self send:WSD_EV_CAMERA_OPENED payload:&rep len:sizeof(rep) extra:nil];
+      break;
+    }
+    int fd = self.fdQueue.firstObject.intValue;
+    [self.fdQueue removeObjectAtIndex:0];
+    struct stat st;
+    size_t page = (size_t)getpagesize();
+    uint64_t floor_off = m->offset & ~(uint64_t)(page - 1), delta = m->offset - floor_off;
+    uint64_t maplen = (delta + m->size + page - 1) & ~(uint64_t)(page - 1);
+    uint64_t frame_bytes = (uint64_t)m->width * (uint64_t)m->height * 3ULL;
+    uint64_t need_bytes = sizeof(struct wsd_camera_shm) + 2ULL * frame_bytes;
+    if (!m->stream_id || self.cameras[@(m->stream_id)] || self.cameras.count >= 8 ||
+        m->width < 16 || m->height < 16 || m->width > 1920 || m->height > 1080 ||
+        m->size < need_bytes || (delta % 8) || fstat(fd, &st) ||
+        (uint64_t)st.st_size < m->offset + m->size) {
+      close(fd);
+      struct wsd_ev_camera_opened rep = {m->stream_id, 0, 0, WSD_CAMERA_STATUS_ERROR, -EINVAL, 0};
+      [self send:WSD_EV_CAMERA_OPENED payload:&rep len:sizeof(rep) extra:nil];
+      break;
+    }
+    void *p = mmap(NULL, (size_t)maplen, PROT_READ | PROT_WRITE, MAP_SHARED, fd, (off_t)floor_off);
+    close(fd);
+    if (p == MAP_FAILED) {
+      struct wsd_ev_camera_opened rep = {m->stream_id, 0, 0, WSD_CAMERA_STATUS_ERROR, -errno, 0};
+      [self send:WSD_EV_CAMERA_OPENED payload:&rep len:sizeof(rep) extra:nil];
+      break;
+    }
+    WsdCamera *cam = [WsdCamera new];
+    cam.streamId = m->stream_id;
+    cam.cameraIndex = m->camera_index;
+    cam.width = m->width;
+    cam.height = m->height;
+    cam.frameBytes = (uint32_t)frame_bytes;
+    cam.map = p;
+    cam.mapLen = (size_t)maplen;
+    cam.shm = (struct wsd_camera_shm *)((uint8_t *)p + delta);
+    cam.pixels = (uint8_t *)cam.shm + sizeof(struct wsd_camera_shm);
+    cam.client = self;
+    memset(cam.shm, 0, sizeof(struct wsd_camera_shm));
+    cam.shm->width = m->width;
+    cam.shm->height = m->height;
+    cam.shm->stride = m->width * 3u;
+    cam.shm->status = WSD_CAMERA_STATUS_STARTING;
+    self.cameras[@(m->stream_id)] = cam;
+
+    uint32_t sid = m->stream_id, w = m->width, h = m->height, fps = m->fps_den ? m->fps_den : 30u;
+    __weak WsdClient *weakSelf = self;
+    dispatch_async(g_camera_queue, ^{
+      int rc = [cam startOnCameraQueueWithFps:fps];
+      dispatch_async(dispatch_get_main_queue(), ^{
+        WsdClient *c = weakSelf;
+        if (!c || c.dead || c.cameras[@(sid)] != cam) {
+          if (rc == 0) dispatch_async(g_camera_queue, ^{ [cam teardown]; });
+          return;
+        }
+        if (rc != 0) {
+          [c.cameras removeObjectForKey:@(sid)];
+          dispatch_async(g_camera_queue, ^{ [cam teardown]; });
+          struct wsd_ev_camera_opened rep = {
+              sid, 0, 0, (rc == -EACCES) ? WSD_CAMERA_STATUS_DENIED : WSD_CAMERA_STATUS_ERROR, rc, 0};
+          [c send:WSD_EV_CAMERA_OPENED payload:&rep len:sizeof(rep) extra:nil];
+        } else {
+          struct wsd_ev_camera_opened rep = {sid, w, h, WSD_CAMERA_STATUS_STREAMING, 0, 0};
+          [c send:WSD_EV_CAMERA_OPENED payload:&rep len:sizeof(rep) extra:nil];
+        }
+      });
+    });
+    break;
+  }
+  case WSD_CAMERA_CLOSE: {
+    NEED(wsd_camera_stream);
+    WsdCamera *cam = self.cameras[@(m->stream_id)];
+    if (!cam) break;
+    [self.cameras removeObjectForKey:@(m->stream_id)];
+    dispatch_async(g_camera_queue, ^{ [cam teardown]; });
+    break;
+  }
   case WSD_QUIT:
     LOG("client %d asked the server to quit", self.pid);
     restore_input_state();
@@ -4632,13 +5223,12 @@ static BOOL screens_changed(void) {
   struct wsd_hello_reply r = display_info();
   BOOL rescaled = r.backing_scale_x1000 != g_display.backing_scale_x1000 ||
                   r.display_width_px != g_display.display_width_px || r.display_height_px != g_display.display_height_px;
+  BOOL changed = rescaled || r.max_refresh_hz != g_display.max_refresh_hz ||
+                 r.native_width_px != g_display.native_width_px || r.native_height_px != g_display.native_height_px;
+  g_display = r; /* fitScreen already needs the new size to place the overlay and send EV_RESIZE */
   for (WsdClient *c in g_clients)
     for (WsdWindow *w in c.windows.allValues) [w fitScreen:rescaled];
-  if (r.display_width_px == g_display.display_width_px && r.display_height_px == g_display.display_height_px &&
-      r.max_refresh_hz == g_display.max_refresh_hz && r.backing_scale_x1000 == g_display.backing_scale_x1000 &&
-      r.native_width_px == g_display.native_width_px && r.native_height_px == g_display.native_height_px)
-    return NO;
-  g_display = r;
+  if (!changed) return NO;
   LOG("main screen now %ux%u px at %u Hz, scale %.2f (native %ux%u)", r.display_width_px, r.display_height_px,
       r.max_refresh_hz, r.backing_scale_x1000 / 1000.0, r.native_width_px, r.native_height_px);
   for (WsdClient *c in g_clients) [c send:WSD_EV_DISPLAY payload:&r len:sizeof(r) extra:nil];
@@ -4881,6 +5471,7 @@ static void accept_one(int ls) {
   c.fdQueue = [NSMutableArray array];
   c.windows = [NSMutableDictionary dictionary]; c.buffers = [NSMutableDictionary dictionary];
   c.audio = [NSMutableDictionary dictionary];
+  c.cameras = [NSMutableDictionary dictionary];
   c.cursors = [NSMutableDictionary dictionary];
   c.events = [NSMutableDictionary dictionary];
   c.readSrc = dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, fd, 0, dispatch_get_main_queue());
@@ -5044,11 +5635,20 @@ int main(int argc, char **argv) {
             g_frame_gen ? "enabled (2x color-only optical flow)" : "unsupported on this OS/GPU",
             modeName);
       }
-      g_overlay_max_drawables = (g_frame_gen || (should_disable_display_sync() && !g_low_latency)) ? 3 : 2;
+      /* Keep 3 drawables (maxInFlightDrawables == 2) by default: with 2 drawables,
+       * maxInFlightDrawables drops to 1 and macOS CoreAnimation's ~2-refresh presentation
+       * pipeline halves 120 Hz displays to 60 FPS and starves MetalFX FrameGen's held real frame. */
+      g_overlay_max_drawables = 3;
       const char *maxd_env = getenv("WSD_MAX_DRAWABLES");
       if (maxd_env && *maxd_env) {
         int md = atoi(maxd_env);
-        if (md == 2 || md == 3) g_overlay_max_drawables = (NSUInteger)md;
+        if (md == 2 || md == 3) {
+          if (md < 3 && g_frame_gen) {
+            LOG("ignoring WSD_MAX_DRAWABLES=%d because MetalFX FrameGen requires 3 drawables", md);
+          } else {
+            g_overlay_max_drawables = (NSUInteger)md;
+          }
+        }
       }
     }
     BOOL want_voice = [preferences boolForKey:@"WsdVoiceProcessing"];
@@ -5067,6 +5667,8 @@ int main(int argc, char **argv) {
     /* as urgent as the game's own sound: its turns are a few loads and stores */
     g_audio_clock_queue = dispatch_queue_create(
         "wsd.audio.clock", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
+    g_camera_queue = dispatch_queue_create(
+        "wsd.camera", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0));
     g_audio_run = [NSMutableArray array];
     if (!g_headless) {
       g_queue = [g_dev newCommandQueue];
